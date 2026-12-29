@@ -48,3 +48,13 @@ class Chunk:
 
     text: str
     vector: Iterable[float]
+
+
+@dataclass(frozen=True)
+class Hit:
+    """One permitted chunk, identified by document and zero-based position."""
+
+    document_id: str
+    position: int
+    text: str
+    score: float

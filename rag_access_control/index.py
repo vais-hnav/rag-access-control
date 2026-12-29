@@ -1,15 +1,23 @@
 """SQLite-backed document index. Use one Index per thread."""
 
+import heapq
 import sqlite3
 from collections.abc import Collection, Iterable
+from contextlib import closing
 from os import PathLike
 from typing import Self
 
-from ._sql import READABLE, SCHEMA
-from ._vectors import encode
-from .models import Chunk, Policy, Principal, check_id, checked_ids
+from ._sql import PERMITTED_CHUNKS, READABLE, SCHEMA
+from ._vectors import cosine, encode, unit_vector
+from .models import Chunk, Hit, Policy, Principal, check_id, checked_ids
 
 _NO_GRANTS = Policy()
+
+
+def _identity(principal: Principal) -> dict[str, str]:
+    if not isinstance(principal, Principal):
+        raise TypeError("expected an authenticated Principal")
+    return {"tenant": principal.tenant_id, "user": principal.user_id}
 
 
 class Index:
@@ -116,24 +124,39 @@ class Index:
     def set_groups(self, principal: Principal, group_ids: Collection[str]) -> None:
         """Replace memberships for one tenant and user. An empty set removes all."""
         groups = checked_ids(group_ids)
-        key = (principal.tenant_id, principal.user_id)
+        params = _identity(principal)
         with self._db:
-            self._db.execute("DELETE FROM memberships WHERE tenant_id=? AND user_id=?", key)
+            self._db.execute(
+                "DELETE FROM memberships WHERE tenant_id=:tenant AND user_id=:user", params
+            )
             self._db.executemany(
-                "INSERT INTO memberships VALUES (?, ?, ?)",
-                ((*key, group) for group in groups),
+                "INSERT INTO memberships VALUES (:tenant, :user, :group_id)",
+                ({**params, "group_id": group} for group in groups),
             )
 
     def can_read(self, principal: Principal, document_id: str) -> bool:
         """Return False for both missing and unauthorized documents."""
-        return (
-            self._db.execute(
-                READABLE + "SELECT 1 FROM readable WHERE document_id = :doc",
-                {
-                    "tenant": principal.tenant_id,
-                    "user": principal.user_id,
-                    "doc": check_id(document_id),
-                },
-            ).fetchone()
-            is not None
-        )
+        row = self._db.execute(
+            READABLE + "SELECT 1 FROM readable WHERE document_id = :doc",
+            {**_identity(principal), "doc": check_id(document_id)},
+        ).fetchone()
+        return row is not None
+
+    def search(
+        self, principal: Principal, vector: Iterable[float], *, k: int = 5
+    ) -> list[Hit]:
+        """Return up to k authorized chunks in descending cosine similarity order."""
+        params = _identity(principal)
+        if type(k) is not int or k < 1:
+            raise ValueError("k must be a positive integer")
+        query = unit_vector(vector, self._dimensions)
+        # Authorization and chunk reads share one SQLite statement and snapshot.
+        # No top-k limit is applied until after permission filtering.
+        with closing(self._db.execute(PERMITTED_CHUNKS, params)) as rows:
+            hits = (
+                Hit(doc, position, text, cosine(query, stored))
+                for doc, position, text, stored in rows
+            )
+            return heapq.nsmallest(
+                k, hits, key=lambda hit: (-hit.score, hit.document_id, hit.position)
+            )

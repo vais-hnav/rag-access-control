@@ -63,3 +63,11 @@ readable AS (
     HAVING MIN(CASE WHEN r.effect = 'allow' THEN 1 ELSE 0 END) = 1
 )
 """
+
+PERMITTED_CHUNKS = (
+    READABLE
+    + """
+SELECT c.document_id, c.position, c.content, c.vector
+FROM readable JOIN chunks AS c USING (tenant_id, document_id)
+"""
+)
