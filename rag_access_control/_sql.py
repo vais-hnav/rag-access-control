@@ -64,10 +64,19 @@ readable AS (
 )
 """
 
-PERMITTED_CHUNKS = (
+# Drive the ranking from readable document keys. SQLite preserves CROSS JOIN
+# order. The limited subquery carries keys and scores, never passage text.
+SEARCH = (
     READABLE
     + """
-SELECT c.document_id, c.position, c.content, c.vector
-FROM readable JOIN chunks AS c USING (tenant_id, document_id)
+, winners AS (
+    SELECT c.tenant_id, c.document_id, c.position, rag_cosine(c.vector) AS score
+    FROM readable CROSS JOIN chunks AS c USING (tenant_id, document_id)
+    ORDER BY score DESC, c.document_id, c.position
+    LIMIT :k
+)
+SELECT w.document_id, w.position, c.content, w.score
+FROM winners AS w JOIN chunks AS c USING (tenant_id, document_id, position)
+ORDER BY w.score DESC, w.document_id, w.position
 """
 )

@@ -2,6 +2,7 @@
 
 import itertools
 import math
+import sqlite3
 import struct
 import tempfile
 import unittest
@@ -15,6 +16,66 @@ SAM = Principal("oak", "sam")
 
 
 class RetrievalBoundaryTest(unittest.TestCase):
+    def test_scoring_error_returns_no_partial_rows_and_next_search_is_fresh(self):
+        db = self.enterContext(Index(model="pairs", dimensions=2))
+        db.put_document(
+            "oak",
+            "plan",
+            [Chunk("Launch", [1, 0]), Chunk("Checklist", [0, 1])],
+            policy=Policy(allow_users={"sam"}),
+        )
+        returned = []
+
+        def capture(cursor, row):
+            returned.append(row)
+            return row
+
+        db._db.row_factory = capture
+        # Fail after a perfect match. Even k=1 must finish evaluating candidates.
+        with patch("rag_access_control.index.cosine", side_effect=[1.0, ValueError()]):
+            with self.assertRaises(sqlite3.OperationalError):
+                db.search(SAM, [1, 0], k=1)
+        self.assertEqual(returned, [])
+        self.assertEqual(db.search(SAM, [0, 1], k=1)[0].text, "Checklist")
+
+    def test_only_winning_passages_cross_the_sqlite_result_boundary(self):
+        db = self.enterContext(Index(model="pairs", dimensions=2))
+        grant = Policy(allow_users={"sam"})
+        db.set_groups(SAM, {"vendors"})
+        texts = [f"passage-{i}".ljust(4096, ".") for i in range(100)]
+        db.put_document(
+            "oak", "plan", [Chunk(t, [i + 1, 1]) for i, t in enumerate(texts)], policy=grant
+        )
+        # All 30 excluded vectors would beat the best eligible match.
+        blocked = [Chunk(f"blocked-{i}".ljust(4096, "."), [1, 0]) for i in range(10)]
+        conflict = Policy(allow_users={"sam"}, deny_groups={"vendors"})
+        db.put_document("oak", "denied", blocked, policy=conflict)
+        db.put_document("oak", "private", blocked)
+        db.put_document("elm", "plan", blocked, policy=grant)
+
+        passages = []
+        statements = []
+
+        def observe(cursor, row):
+            # Inspect every returned value, even rows later discarded by Python.
+            passages.extend(v for v in row if isinstance(v, str) and len(v) == 4096)
+            return row
+
+        db._db.row_factory = observe
+        db._db.set_trace_callback(statements.append)
+        for k in (1, 5, 1000, 2**64):
+            with self.subTest(k=k):
+                passages.clear()
+                statements.clear()
+                with patch("rag_access_control.index.cosine", wraps=cosine) as score:
+                    hits = db.search(SAM, [1, 0], k=k)
+                expected = texts[::-1][:k]
+                self.assertEqual(len(statements), 1)
+                self.assertEqual(score.call_count, 100)
+                self.assertEqual([hit.text for hit in hits], expected)
+                self.assertEqual(len(passages), len(expected))
+                self.assertCountEqual(passages, expected)
+
     def test_exact_candidates_for_every_rule_and_membership_combination(self):
         db = self.enterContext(Index(model="pairs", dimensions=2))
         # One user and two groups, each independently granted and/or denied.

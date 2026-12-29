@@ -1,13 +1,13 @@
 """SQLite-backed document index. Use one Index per thread."""
 
-import heapq
 import sqlite3
 from collections.abc import Collection, Iterable
 from contextlib import closing
+from functools import partial
 from os import PathLike
 from typing import Self
 
-from ._sql import PERMITTED_CHUNKS, READABLE, SCHEMA
+from ._sql import READABLE, SCHEMA, SEARCH
 from ._vectors import cosine, encode, unit_vector
 from .models import Chunk, Hit, Policy, Principal, check_id, checked_ids
 
@@ -36,6 +36,8 @@ class Index:
             isolation_level="IMMEDIATE",
         )
         try:
+            # Keep application callbacks out of schema expressions and triggers.
+            self._db.execute("PRAGMA trusted_schema = OFF")
             self._db.execute("PRAGMA foreign_keys = ON")
             if self._db.execute("PRAGMA foreign_keys").fetchone() != (1,):
                 raise RuntimeError("SQLite foreign key enforcement is required")
@@ -150,13 +152,13 @@ class Index:
         if type(k) is not int or k < 1:
             raise ValueError("k must be a positive integer")
         query = unit_vector(vector, self._dimensions)
-        # Authorization and chunk reads share one SQLite statement and snapshot.
-        # No top-k limit is applied until after permission filtering.
-        with closing(self._db.execute(PERMITTED_CHUNKS, params)) as rows:
-            hits = (
-                Hit(doc, position, text, cosine(query, stored))
-                for doc, position, text, stored in rows
-            )
-            return heapq.nsmallest(
-                k, hits, key=lambda hit: (-hit.score, hit.document_id, hit.position)
-            )
+        # SQLite binds signed 64-bit integers. Larger limits still mean all hits.
+        limit = min(k, 2**63 - 1)
+        # Keep the query vector local to this search. The callback receives only
+        # permitted vectors. SQLite returns text after ranking in the same snapshot.
+        self._db.create_function("rag_cosine", 1, partial(cosine, query))
+        try:
+            with closing(self._db.execute(SEARCH, {**params, "k": limit})) as rows:
+                return [Hit(*row) for row in rows]
+        finally:
+            self._db.create_function("rag_cosine", 1, None)
