@@ -17,11 +17,12 @@ sequenceDiagram
     participant DB as SQLite
     participant S as Cosine scorer
     App->>I: Search as Jo at Oak for one passage
-    I->>DB: Select readable chunks for Jo at Oak
+    I->>DB: Find the best readable passage for Jo at Oak
     DB->>DB: Match staff and vendor rules with the direct grant
-    DB-->>I: Staff update only
-    I->>S: Compare the query with the staff update
-    S-->>I: 0.390 with word counts
+    DB->>S: Staff update vector
+    S-->>DB: 0.390 with word counts
+    DB->>DB: Look up text for the winning key
+    DB-->>I: Staff update, source and score
     I-->>App: Staff update and source details
 ```
 
@@ -43,11 +44,15 @@ The index treats IDs as exact, case-sensitive strings. Users and groups have dis
 
 The query groups matching rules by tenant and document. A document with no match produces no group, so it remains private. For each group, an allow contributes 1 and a deny contributes 0. Only groups whose minimum is 1 survive. This gives every matching deny priority and prevents duplicate hits when several grants apply.
 
-The final join uses **both tenant ID and document ID**. Every chunk inherits the parent's decision. The database returns only eligible rows to Python. A caller never needs to check access separately and then fetch content in a second operation.
+The first join uses **both tenant ID and document ID** to find the chunks of readable documents. Every chunk inherits its parent's decision. The [SQLite join order](https://www.sqlite.org/optoverview.html#manual_control_of_query_plans_using_cross_join) puts the readable documents on the outside of the loop. Each one supplies a key for looking up its own vectors.
 
 ### Which passage comes back?
 
-[The search method](rag_access_control/index.py) normalizes the query and streams the permitted rows into an exact cosine search. Stored vectors are already normalized. A heap keeps up to `k` results. A tie goes to the earlier document ID, then the lower chunk position.
+[The search method](rag_access_control/index.py) normalizes the query once. It registers [the Python cosine function](rag_access_control/_vectors.py) with SQLite for this search. SQLite passes each permitted vector to the function and gets a score back. The callback has no passage text argument.
+
+The `winners` part of the query keeps up to `k` keys and scores. A tie goes to the earlier document ID, then the lower chunk position. The final join fetches text by **tenant, document and chunk position**. Dropping the tenant here could expose Elm's text even if every score was correct. The outer query repeats the sort to preserve the ranking after the join.
+
+The library releases the callback in a `finally` block. One test makes the scorer raise a `ValueError` after a perfect first match. The caller gets `sqlite3.OperationalError`, the driver returns no partial rows and a second search with a different query succeeds.
 
 A `Hit` contains the document ID, zero-based position, text and score. The result limit counts chunks. Several chunks from one document can appear. A search with no accessible passages returns an empty list. A low score can still win, so applications that need an evidence threshold should check the score before sending context to a model.
 
@@ -69,13 +74,66 @@ Scores are rounded to three decimals and can vary by model or runtime. Each run 
 
 ## Check the evidence
 
-The labels beside each person's name come from the demo script. To see whether a forbidden passage reached the scorer, run the focused [retrieval test](tests/test_search.py) from the repository root.
+The labels beside each person's name come from the demo script. The [retrieval checks](tests/test_boundaries.py) observe what actually crossed two boundaries during a search. Run them from the repository root.
 
 ```sh
-python3 -m unittest -v tests.test_search.SearchTest.test_stronger_forbidden_matches_never_reach_the_scorer
+python3 -m unittest -v tests.test_boundaries
 ```
 
-The test wraps the real cosine function and counts calls. Thirty restricted passages have the same vector as the question, `[1, 0]`. The permitted passage has vector `[3, 4]`. Its length is 5, so its score against the question is 3 divided by 5. Look for `score.assert_called_once()` alongside the check for 0.6. A search that scored everything and removed private hits later would fail the call count.
+### Which vectors reached the scorer?
+
+Counting calls alone can miss a swap. One forbidden vector could replace one allowed vector and leave the count unchanged. The test gives every chunk a different vector of the form `[tag, 1]`. Dividing the first coordinate by the second recovers the tag even after normalization.
+
+The fixture tries all 64 ways to grant or deny access to one user and two groups. One group shares the user's name. Two tenants reuse the same 64 document IDs. Every document has two chunks with opposite tags. The query `[0, 1]` gives those chunks equal scores, so a tie at the cutoff tests which position survives.
+
+For four membership states and three result limits, a separate calculation uses the original six rule bits to list the expected tags. The test compares those tags with **every scorer input**, including duplicates. It also checks the returned IDs, positions, text and scores against a full sort. It never asks `can_read` for the expected answer.
+
+### How much text came back?
+
+A second fixture gives Sam 100 readable passages and 30 forbidden perfect matches. Each passage contains 4,096 ASCII bytes. A [Python row factory](https://docs.python.org/3/library/sqlite3.html#how-to-create-and-use-row-factories) observes the result rows before the library builds any hits. A trace callback counts statements.
+
+| Requested hits | Text returned by the [original search](https://github.com/vais-hnav/rag-access-control/blob/fc8c7cd4081e481435f5c6c31ad3fc1397bab7db/rag_access_control/index.py) | Text returned by the [revised query](rag_access_control/_sql.py) |
+| ---: | ---: | ---: |
+| 1 | 409,600 bytes | 4,096 bytes |
+| 5 | 409,600 bytes | 20,480 bytes |
+| 1,000 | 409,600 bytes | 409,600 bytes |
+
+Both versions scored the same 100 permitted vectors. The old query returned their text to Python for ranking, even when the caller needed one passage. The new query returns the winning text in one statement. These counts cover passage text in result rows. They say nothing about disk reads, process memory, timing or the confidentiality of the underlying SQLite file.
+
+### Would a broken query pass?
+
+Run this example in Python from the checkout. It changes one part of the search at a time in memory and runs the same test. A SQL error would invalidate the experiment, so the example requires an assertion failure for each change.
+
+```python
+from unittest import TestResult
+from unittest.mock import patch
+
+from rag_access_control._sql import SEARCH
+from tests.test_boundaries import RetrievalBoundaryTest
+
+changes = [
+    ("MIN(CASE", "MAX(CASE"),
+    ("USING (tenant_id, document_id)", "USING (document_id)"),
+    ("USING (tenant_id, document_id, position)", "USING (document_id, position)"),
+    (
+        "ORDER BY score DESC, c.document_id, c.position",
+        "ORDER BY score DESC, c.document_id, c.position DESC",
+    ),
+]
+
+for old, new in changes:
+    assert SEARCH.count(old) == 1
+    result = TestResult()
+    test = RetrievalBoundaryTest(
+        "test_exact_candidates_for_every_rule_and_membership_combination"
+    )
+    with patch("rag_access_control.index.SEARCH", SEARCH.replace(old, new)):
+        test.run(result)
+    assert result.failures and not result.errors, result.errors
+    print(new, len(result.failures), "failed comparisons")
+```
+
+Letting a grant override a deny failed all 12 comparisons. Dropping tenant scope from either join also failed all 12. Reversing the chunk tie-break failed eight. The four searches that asked for every chunk still passed because the outer sort restored the order after selection.
 
 ## Change one membership
 
@@ -110,6 +168,8 @@ The first search prints `Autumn`. The second prints `14 October`. Removing a gro
 ### When does the change take effect?
 
 Each search reads memberships, rules and chunks in one [SQLite statement snapshot](https://www.sqlite.org/isolation.html). Once a change commits, the next search sees it, even through another connection. An in-progress search can finish using the previous snapshot. Revocation cannot recall text already delivered to a caller.
+
+The [overlapping write test](tests/test_boundaries.py) enables write-ahead logging on a temporary database. During the first score, a second connection commits a membership removal, a new denial or a private replacement of the plan. Each case starts fresh. The running search returns the original date and the staff update. The next search returns just the update. The replacement's private text must appear in neither result. Triggering the write inside the scorer fixes the order of events without a timer.
 
 | Operation | Effect |
 | --- | --- |

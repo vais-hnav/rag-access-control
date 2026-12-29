@@ -27,3 +27,19 @@ The [demo](rag_access_control/demo.py) keeps the query vector and documents in m
 The [demo tests](tests/test_demo.py) check each person's output with word counts. We also ran the optional local model separately. Its 384-dimensional vectors produced the [same five outcomes](HOW_IT_WORKS.md#compare-the-two-runs).
 
 [`314a70e`](https://github.com/vais-hnav/rag-access-control/commit/314a70ee2ff5718400c709a0a616ad6f0c9e29e1) · 21 tests passed on each version. The offline demo ran from a fresh public clone. Both demos also ran from the installed wheel.
+
+## 4. Identify every scored passage
+
+The original test counted calls. The [new checks](tests/test_boundaries.py) identify each vector independently, including passages that lose the ranking. The test compares the exact inputs and the final hits across all 64 rule combinations for one user and two groups.
+
+A second connection committed a change while the first was scoring. Removing a membership, adding a denial and replacing the document all left the running search on its original snapshot. Each change took effect on the next search.
+
+[`fc8c7cd`](https://github.com/vais-hnav/rag-access-control/commit/fc8c7cd4081e481435f5c6c31ad3fc1397bab7db) · 23 tests passed on Python 3.12 and 3.13 before the retrieval change.
+
+## 5. Fetch the text after choosing the winners
+
+With 100 readable passages and a limit of one, the caller saw one hit but the SQLite driver handed Python all 100 texts. The [new query](rag_access_control/_sql.py) keeps ranking and text lookup in the same statement. It calls the existing cosine function on permitted vectors, then fetches the passages that won.
+
+The [measurement](HOW_IT_WORKS.md#how-much-text-came-back) fell from 409,600 to 4,096 bytes of returned passage text for that search. Asking for everything still returned all 100 passages. The checks rejected [four deliberately incorrect queries](HOW_IT_WORKS.md#would-a-broken-query-pass), including one that calculated the right scores and dropped the tenant check only when looking up text.
+
+[`91b368b`](https://github.com/vais-hnav/rag-access-control/commit/91b368bd984d9ef38bac95b3d177c6a74d9b02f2) · 25 tests passed on Python 3.12 with SQLite 3.55.0 and Python 3.13 with SQLite 3.50.4. The word-count and BGE demos kept all five results.

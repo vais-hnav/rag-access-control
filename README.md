@@ -2,9 +2,9 @@
 
 Sam asks when Atlas launches. The project plan says **14 October**. The update for staff says **autumn**. When Sam leaves the launch team and asks again, which passage should the assistant see?
 
-This Python library checks document permissions before it ranks passages for retrieval-augmented generation (RAG). Your application supplies the signed-in user and the question's embedding. SQLite works out which documents that user can read.
+This Python library checks document permissions before it ranks passages for retrieval-augmented generation (RAG). Your application supplies the signed-in user and the question's embedding. One SQLite statement selects readable documents, ranks their vectors and returns text only for the winning passages.
 
-**[Run the demo](#run-it-yourself)** · [Try a local model](#try-a-local-model) · [Technical walkthrough](HOW_IT_WORKS.md) · [Permission query](rag_access_control/_sql.py)
+**[Run the demo](#run-it-yourself)** · [Try a local model](#try-a-local-model) · [Technical walkthrough](HOW_IT_WORKS.md) · [Check the evidence](HOW_IT_WORKS.md#check-the-evidence) · [Permission query](rag_access_control/_sql.py)
 
 ## What happens to the date?
 
@@ -71,7 +71,9 @@ To use your own documents, start with the [Python example](HOW_IT_WORKS.md#use-y
 python3 -m unittest discover -v
 ```
 
-One [retrieval test](tests/test_search.py) gives the search 30 forbidden passages that match perfectly and one weaker passage the user can read. The test checks that the scorer runs exactly once. Returning the right text after scoring all 31 would fail that check.
+Asking for one passage used to bring **100 readable passages** into Python in our [test case](tests/test_boundaries.py). The caller saw just one, so testing the final answer missed the extra work. Now the scorer still compares all 100 permitted vectors, but SQLite returns one passage. The 30 forbidden matches never reach the scorer.
+
+The [walkthrough](HOW_IT_WORKS.md#check-the-evidence) shows how to count the returned text, change a permission while a search is running and check that deliberately broken queries fail.
 
 ## How the project came together
 
