@@ -10,6 +10,12 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = []
 
+[project.optional-dependencies]
+semantic = ["sentence-transformers>=5.1,<6"]
+
+[project.urls]
+Repository = "https://github.com/vais-hnav/rag-access-control"
+
 [tool.setuptools]
 packages = ["rag_access_control"]
 
