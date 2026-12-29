@@ -1,20 +1,28 @@
 # RAG Access Control
 
-A Python library that checks document permissions **before ranking chunks** for retrieval-augmented generation (RAG). Bring your own embeddings. SQLite handles the rules and storage.
+Sam asks when Atlas launches. The project plan says **14 October**. The update for staff says **autumn**. When Sam leaves the launch team and asks again, which passage should the assistant see?
 
-## What is the launch date for Atlas?
+This Python library checks document permissions before it ranks passages for retrieval-augmented generation (RAG). Your application supplies the signed-in user and the question's embedding. SQLite works out which documents that user can read.
 
-Five searches use the same question and the same index. Each asks for one passage. All documents and people in this demo are fictional.
+**[Run the demo](#run-it-yourself)** · [Try a local model](#try-a-local-model) · [Technical walkthrough](HOW_IT_WORKS.md) · [Permission query](rag_access_control/_sql.py)
 
-| Who asks | What the retriever returns | Why |
+## What happens to the date?
+
+The [demo](rag_access_control/demo.py) asks for one passage each time. If the search picked the closest match first and threw it away when Sam lost access, Sam could get nothing. Checking permissions first leaves room for the staff update.
+
+| Who asks | What comes back | Why |
 | --- | --- | --- |
-| Sam at Oak | 14 October | The launch team can read the plan. |
-| Jo at Oak | Autumn, no exact date | A vendor restriction overrides Jo's direct grant. The staff update is still available. |
-| Ari at Oak | No context | No grants match. |
-| Sam at Elm | 3 March | Elm has a different plan under the same document ID. |
-| Sam at Oak, after revocation | Autumn, no exact date | Sam left the launch team but still has staff access. |
+| Sam at Oak | 14 October | Sam belongs to the launch team. |
+| Jo at Oak | Autumn | The plan names Jo as a reader, but the vendor restriction takes priority. |
+| Ari at Oak | No context | Ari has no matching grant. |
+| Sam at Elm | 3 March | Elm has its own plan under the same document ID. |
+| Sam at Oak again | Autumn | Sam left the launch team and kept staff access. |
 
-With Python 3.12 or newer, run the demo from a fresh checkout. The default uses word counts, needs no dependencies and runs offline.
+The first and last searches use the same question, vectors and documents. Only Sam's group membership changes. All the people and documents are fictional.
+
+## Run it yourself
+
+Use Python 3.12 or newer. The first demo counts words and runs offline with the Python standard library.
 
 ```sh
 git clone https://github.com/vais-hnav/rag-access-control.git
@@ -22,43 +30,25 @@ cd rag-access-control
 python3 -m rag_access_control.demo
 ```
 
-[Follow one search through the SQL and scorer](HOW_IT_WORKS.md) · [See the retrieval tests](tests/test_search.py)
+If you downloaded the ZIP, open a terminal in the unpacked folder containing `pyproject.toml` and run the last command.
 
-## Use it in a RAG pipeline
+Compare the first and last entries for Sam at Oak.
 
-Install the package from the checkout with `python3 -m pip install .` in your virtual environment. Authenticate the user in your application, embed the question, and pass only the returned passages to the model. The two-dimensional vectors here make the ranking easy to check by hand.
+```text
+Sam at Oak | Launch team member
+  launch-plan [0]  cosine 0.802
+  The launch date for Atlas is 14 October.
 
-```python
-from rag_access_control import Chunk, Index, Policy, Principal
-
-mia = Principal("oak", "mia")
-with Index(model="example", dimensions=2) as index:
-    index.set_groups(mia, {"staff", "contractors"})
-    index.put_document(
-        "oak",
-        "payroll",
-        [Chunk("Salary adjustments", [1, 0])],
-        policy=Policy(allow_users={"mia"}, deny_groups={"contractors"}),
-    )
-    index.put_document(
-        "oak",
-        "handbook",
-        [Chunk("Pay schedule", [3, 4])],
-        policy=Policy(allow_groups={"staff"}),
-    )
-    hits = index.search(mia, [1, 0], k=1)
-    context = [hit.text for hit in hits]
-    assert context == ["Pay schedule"]
-
-    index.set_groups(mia, {"contractors"})
-    assert index.search(mia, [1, 0], k=1) == []
+Sam at Oak | Launch access revoked, still on staff
+  staff-update [0]  cosine 0.390
+  Atlas will launch in the autumn. We will share an exact date later.
 ```
 
-The payroll passage is a perfect vector match. SQLite excludes it before scoring, so it cannot take the only available slot. Each search reads the current rules and group memberships in a single statement. The next search sees committed changes without reindexing.
+Those lines show the actual passages your application could send to a language model. The demo stops there.
 
-## Run with semantic embeddings
+## Try a local model
 
-This version uses [BGE small English v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) on the CPU. The first run downloads model weights unless they're already cached. Inference runs locally. No API key is needed.
+Repeat the five searches with [BGE small English v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5). From the repository root on macOS or Linux, run these commands.
 
 ```sh
 python3 -m venv .venv
@@ -67,21 +57,22 @@ python -m pip install ".[semantic]"
 python -m rag_access_control.demo --semantic
 ```
 
-## Where permissions apply
+The first run downloads the model unless it's already cached. It runs on the CPU without an API key. Look for `384 dimensions` at the top. In our run the scores changed, but all five searches returned the [same results](HOW_IT_WORKS.md#compare-the-two-runs).
 
-The host application authenticates a user and selects their tenant. Each tenant has its own documents, groups and memberships. The index stores a single policy per document in SQLite. Every chunk inherits that policy.
+## Try changing one thing
 
-- A document starts private. At least one user or group grant must match.
-- A matching user or group deny blocks the entire document.
-- Replacing the document replaces its grants and denies in the same transaction. Use `set_policy` to change access without replacing chunks.
-- `set_groups` replaces one user's memberships in one tenant. Only a trusted administrator or sync process should call it.
+Jo has a direct grant and a group restriction on the same document. [Remove just the restriction](HOW_IT_WORKS.md#change-one-membership) in a temporary index and repeat the search. Jo can now see the date. This is why a membership update needs to include groups that restrict access, too.
 
-Use `Index("knowledge.sqlite", model="my-encoder-v1", dimensions=384)` for a file-backed index. Keep the database and write operations private to the host. Anyone with direct file access can read the documents. The library provides retrieval only. Authentication, embedding your own data and answer generation stay in your application.
+To use your own documents, start with the [Python example](HOW_IT_WORKS.md#use-your-own-documents). Your application authenticates users, supplies embeddings and decides what to do with the returned passages.
 
-## Verify the behavior
+## Check the results
 
 ```sh
 python3 -m unittest discover -v
 ```
 
-The suite checks all 16 combinations of direct and inherited grants and denies. It also counts calls to the scorer, checks revocation across separate connections, and compares ranked results with a second implementation of the permission rules.
+One [retrieval test](tests/test_search.py) gives the search 30 forbidden passages that match perfectly and one weaker passage the user can read. The test checks that the scorer runs exactly once. Returning the right text after scoring all 31 would fail that check.
+
+## How the project came together
+
+The [original plan](PLAN.md) explains why Sam asks twice. The [implementation log](IMPLEMENTATION.md) links each phase to its commit and test results.
