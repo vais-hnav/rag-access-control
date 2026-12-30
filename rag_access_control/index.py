@@ -5,6 +5,7 @@ from collections.abc import Collection, Iterable
 from contextlib import closing
 from functools import partial
 from os import PathLike
+from pathlib import Path
 from typing import Self
 
 from ._sql import READABLE, SCHEMA, SEARCH
@@ -54,6 +55,26 @@ class Index:
                     raise ValueError("index uses a different model or vector size")
         except BaseException:
             self.close()
+            raise
+
+    @classmethod
+    def open_existing(cls, path: str | PathLike, *, model: str) -> Self:
+        """Open a provisioned index for querying without creating or migrating it."""
+        check_id(model)
+        uri = Path(path).resolve().as_uri() + "?mode=ro"
+        db = sqlite3.connect(uri, uri=True, autocommit=True)
+        try:
+            db.execute("PRAGMA trusted_schema = OFF")
+            row = db.execute("SELECT model, dimensions FROM settings WHERE singleton=1")
+            settings = row.fetchone()
+            if settings is None or settings[0] != model:
+                raise ValueError("index uses a different embedding model")
+            instance = cls.__new__(cls)
+            instance._db = db
+            instance._dimensions = settings[1]
+            return instance
+        except BaseException:
+            db.close()
             raise
 
     def close(self) -> None:

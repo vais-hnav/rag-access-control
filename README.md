@@ -1,5 +1,24 @@
 # RAG Access Control
 
+## Answer a real question
+
+Copy [`.env.example`](.env.example) to `.env` if you don't have one yet. Set `GEMINI_API_KEY` for `AI_MODEL=gemini/gemini-3.5-flash-lite`. To test the connection with fictional data, run `python3 -m rag_access_control.demo --live` in this checkout.
+
+Use Python 3.12+ with an [existing SQLite index](HOW_IT_WORKS.md#use-your-own-documents). Pass the signed-in tenant and user from your trusted application. Provide a JSON object with `question` and `vector` on standard input. Compute that vector with the same encoder used to index the documents.
+
+```sh
+python3 -m rag_access_control --index documents.sqlite --encoder my-encoder-v1 \
+  --tenant oak --user sam --limit 3 --allow-hosted < local/query.json
+```
+
+For example, a two-dimensional index accepts `{"question":"When does the library close?","vector":[1,0]}`. The command opens the index read-only. Only the question and winning passages go to the model. The host checks that the quotation occurs in the selected passage and repeats the search before releasing the answer. A revocation can suppress the answer after submission, but it cannot recall data already sent. No match or an unsupported question yields `{"answer":null}`.
+
+Python hosts can call `rag_access_control.answer(index, principal, question, vector, k=3, allow_hosted=True)`. The returned `Answer` has `text`, `document_id` and `position`. Verify relevance separately. An exact quotation can still answer the wrong question.
+
+**Model settings.** Keep the key in the ignored `.env` or the shell. Installed packages use the shell. Use `ollama/MODEL_TAG`, `openai/MODEL_ID` or `custom/MODEL_ID` with the matching settings for other providers. Legacy `DEMO_MODEL` settings still work. Omit `--allow-hosted` for a trusted loopback server. Use only a local server that does not forward data. Hosted requests may incur charges.
+
+## Try the fictional example
+
 Sam asks when Atlas launches. The project plan says **14 October**. The update for staff says **autumn**. When Sam leaves the launch team and asks again, which passage should the assistant see?
 
 This Python library checks document permissions before it ranks passages for retrieval-augmented generation (RAG). Your application supplies the signed-in user and the question's embedding. One SQLite statement selects readable documents, ranks their vectors and returns text only for the winning passages.
@@ -44,7 +63,15 @@ Sam at Oak | Launch access revoked, still on staff
   Atlas will launch in the autumn. We will share an exact date later.
 ```
 
-Those lines show the actual passages your application could send to a language model. The demo stops there.
+Those lines show the actual passages your application could send to a language model. The offline demo stops there.
+
+## Ask a model for the answer
+
+```sh
+python3 -m rag_access_control.demo --live
+```
+
+Each successful search sends the fictional question and one permitted passage in a fresh request. The demo checks that the answer occurs in that passage. Expect four requests, with no request for Ari. Sam's answer at Oak should change from **14 October** to **autumn**. Retrieval and embeddings stay local.
 
 ## Try a local model
 

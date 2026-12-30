@@ -3,8 +3,10 @@
 import argparse
 import re
 from collections import Counter
+from functools import partial
 
 from . import Chunk, Index, Policy, Principal
+from ._model import ModelError, complete
 
 QUESTION = "What is the launch date for Atlas?"
 OAK_PLAN = "The launch date for Atlas is 14 October."
@@ -47,7 +49,20 @@ def _semantic_vectors() -> list[list[float]]:
     return encoder.encode([query, *PASSAGES], show_progress_bar=False).tolist()
 
 
-def _show(index: Index, user: Principal, query, reason: str) -> None:
+def _answer(passage: str) -> str:
+    answer = complete(
+        "Answer the question with only the exact date or season copied verbatim "
+        "from the passage. No quotes, punctuation or explanation.\n"
+        f"Question: {QUESTION}\nPassage: {passage}",
+        allow_hosted=True,
+    )
+    # A model cannot introduce a date from a different document or an earlier request.
+    if answer not in passage:
+        raise ModelError("Withheld a model answer absent from the permitted passage.")
+    return answer
+
+
+def _show(index: Index, query, user: Principal, reason: str, *, live: bool) -> None:
     print(f"\n{user.user_id.title()} at {user.tenant_id.title()} | {reason}")
     hits = index.search(user, query, k=1)
     if not hits:
@@ -56,9 +71,11 @@ def _show(index: Index, user: Principal, query, reason: str) -> None:
     hit = hits[0]
     print(f"  {hit.document_id} [{hit.position}]  cosine {hit.score:.3f}")
     print(f"  {hit.text}")
+    if live:
+        print(f"  Model answer | {_answer(hit.text)}")
 
 
-def run(*, semantic: bool = False) -> None:
+def run(*, semantic: bool = False, live: bool = False) -> None:
     model = f"{MODEL}@{REVISION}" if semantic else "word-counts"
     query, *vectors = _semantic_vectors() if semantic else _word_counts()
     plan, checklist, staff, other = (
@@ -85,21 +102,29 @@ def run(*, semantic: bool = False) -> None:
         index.set_groups(sam, {"staff", "launch"})
         index.set_groups(jo, {"staff", "vendors"})
 
-        _show(index, sam, query, "Launch team member")
-        _show(index, jo, query, "Vendor restriction overrides a direct grant")
-        _show(index, Principal("oak", "ari"), query, "No grants")
-        _show(index, Principal("elm", "sam"), query, "Same IDs in a different tenant")
+        show = partial(_show, index, query, live=live)
+        show(sam, "Launch team member")
+        show(jo, "Vendor restriction overrides a direct grant")
+        show(Principal("oak", "ari"), "No grants")
+        show(Principal("elm", "sam"), "Same IDs in a different tenant")
 
         index.set_groups(sam, {"staff"})
-        _show(index, sam, query, "Launch access revoked, still on staff")
+        show(sam, "Launch access revoked, still on staff")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "--semantic", action="store_true", help="use a local BGE sentence embedding model"
     )
-    run(semantic=parser.parse_args().semantic)
+    parser.add_argument(
+        "--live", action="store_true", help="ask a model using each permitted passage"
+    )
+    args = parser.parse_args()
+    try:
+        run(semantic=args.semantic, live=args.live)
+    except ModelError as error:
+        parser.exit(1, f"{error}\n")
 
 
 if __name__ == "__main__":
